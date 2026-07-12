@@ -1,15 +1,10 @@
 import numpy as np
 import networkx as nx
 
-import torch
-from matplotlib import pyplot as plt
-from torch.distributions import Categorical
-
-from GraphRicciCurvature.FormanRicci import FormanRicci
-from GraphRicciCurvature.OllivierRicci import OllivierRicci
+BALANCED_FORMAN = 'balancedFormanCurvature'
 
 
-def find_min_edge(edges, key='formanCurvature'):
+def find_min_edge(edges, key=BALANCED_FORMAN):
     val = float('inf')
     target = None
     for e in edges:
@@ -21,7 +16,7 @@ def find_min_edge(edges, key='formanCurvature'):
     return target
 
 
-def find_max_edge(edges, c_plus, key='formanCurvature'):
+def find_max_edge(edges, c_plus, key=BALANCED_FORMAN):
     val = -float('inf')
     target = None
     for e in edges:
@@ -37,10 +32,90 @@ def cartesian(x, y):
     return [(i, j) for i in x for j in y]
 
 
+def balanced_forman_curvature(graph):
+    """Return the paper's Balanced Forman curvature for every edge.
+
+    This follows equation (3) in Topping et al. (ICLR 2022). The definition
+    assumes a simple, undirected, unweighted graph.
+    """
+    if graph.is_directed() or graph.is_multigraph():
+        raise ValueError('Balanced Forman curvature requires a simple undirected graph')
+    if nx.number_of_selfloops(graph):
+        raise ValueError('Balanced Forman curvature does not support self-loops')
+
+    values = {}
+
+    for u, v in graph.edges:
+        neighbors_u = set(graph.neighbors(u)) - {v}
+        neighbors_v = set(graph.neighbors(v)) - {u}
+        d_i, d_j = graph.degree[u], graph.degree[v]
+        if min(d_i, d_j) == 1:
+            values[(u, v)] = 0.0
+            continue
+
+        d_max, d_min = max(d_i, d_j), min(d_i, d_j)
+        triangles = len(neighbors_u & neighbors_v)
+
+        # Endpoints of chordless four-cycles u-a-b-v-u. Excluding common
+        # neighbours removes cycles with triangle diagonals.
+        side_u = neighbors_u - neighbors_v
+        side_v = neighbors_v - neighbors_u
+        square_counts_u = [
+            sum(graph.has_edge(a, b) for b in side_v) for a in side_u
+        ]
+        square_counts_v = [
+            sum(graph.has_edge(a, b) for a in side_u) for b in side_v
+        ]
+        square_vertices = sum(count > 0 for count in square_counts_u)
+        square_vertices += sum(count > 0 for count in square_counts_v)
+        gamma_max = max(square_counts_u + square_counts_v, default=0)
+
+        value = (
+            (2.0 / d_max)
+            + (2.0 / d_min)
+            - 2.0
+            + (2.0 / d_max + 1.0 / d_min) * triangles
+        )
+        if gamma_max > 0:
+            value += square_vertices / (d_max * gamma_max)
+        values[(u, v)] = float(value)
+
+    return values
+
+
+class BalancedFormanRicci:
+    """Small adapter matching the curvature objects used by :class:`SDRF`."""
+
+    def __init__(self, graph):
+        self.G = nx.Graph(graph)
+
+    def compute_ricci_curvature(self):
+        nx.set_edge_attributes(
+            self.G,
+            balanced_forman_curvature(self.G),
+            BALANCED_FORMAN,
+        )
+        return self.G
+
+
 def curvature_factory(key, graph):
+    if key == BALANCED_FORMAN:
+        return BalancedFormanRicci(graph)
     if key == 'formanCurvature':
+        try:
+            from GraphRicciCurvature.FormanRicci import FormanRicci
+        except ImportError as exc:
+            raise ImportError(
+                "Install the 'ricci' extra to use classic Forman curvature"
+            ) from exc
         return FormanRicci(graph, verbose='ERROR')
-    elif key == 'ricciCurvature':
+    if key == 'ricciCurvature':
+        try:
+            from GraphRicciCurvature.OllivierRicci import OllivierRicci
+        except ImportError as exc:
+            raise ImportError(
+                "Install the 'ricci' extra to use Ollivier-Ricci curvature"
+            ) from exc
         return OllivierRicci(graph, verbose='ERROR')
     raise ValueError(f'unsupported curvature type: {key}')
 
@@ -69,10 +144,12 @@ class SDRF:
     def __init__(
             self,
             initial_G: nx.Graph,
-            C_type: str = 'formanCurvature',
+            C_type: str = BALANCED_FORMAN,
+            seed: int | None = None,
     ):
         self.C_type = C_type
         self.C = curvature_factory(C_type, initial_G)
+        self.rng = np.random.default_rng(seed)
 
     def fit(self, iters=100):
         for t in range(iters):
@@ -92,8 +169,8 @@ class SDRF:
         if ij_edge is None:
             return 0.0
 
-        b0 = list(self.C.G.neighbors(ij_edge[0]))
-        b1 = list(self.C.G.neighbors(ij_edge[1]))
+        b0 = list(self.C.G.neighbors(ij_edge[0])) + [ij_edge[0]]
+        b1 = list(self.C.G.neighbors(ij_edge[1])) + [ij_edge[1]]
         # subgraph = nx.complete_graph(list(b0)+list(b1))
         # subgraph.remove_edge(*ij_edge)
         # kl_edges = subgraph.edges
@@ -119,8 +196,7 @@ class SDRF:
 
         probs = stable_softmax(xs, tau)
         # idx = npr.multinomial(1, xs)
-        self.dist = Categorical(probs=torch.as_tensor(probs, dtype=torch.float32))
-        idx = int(self.dist.sample().item())
+        idx = int(self.rng.choice(len(kl_edges), p=probs))
 
         # rewiring
         print(f'adding {kl_edges[idx]}')
@@ -133,11 +209,15 @@ class SDRF:
         if e:
             self.C.G.remove_edge(*e)
             print(f'removing {e}')
+            self.C = curvature_factory(self.C_type, self.C.G)
+            self.C.compute_ricci_curvature()
 
         return float(xs[idx])
 
 
 if __name__ == '__main__':
+    from matplotlib import pyplot as plt
+
     _dk = dict(
         with_labels=True,
         # font_size=2,
