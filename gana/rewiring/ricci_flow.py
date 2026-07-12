@@ -1,5 +1,4 @@
 import numpy as np
-import numpy.random as npr
 import networkx as nx
 
 import torch
@@ -35,7 +34,7 @@ def find_max_edge(edges, c_plus, key='formanCurvature'):
 
 
 def cartesian(x, y):
-    return [{i, j} for i in x for j in y]
+    return [(i, j) for i in x for j in y]
 
 
 def curvature_factory(key, graph):
@@ -43,12 +42,16 @@ def curvature_factory(key, graph):
         return FormanRicci(graph, verbose='ERROR')
     elif key == 'ricciCurvature':
         return OllivierRicci(graph, verbose='ERROR')
+    raise ValueError(f'unsupported curvature type: {key}')
 
 
 def stable_softmax(x, tau=1.0):
-    x = tau * (x - max(x))
+    x = np.asarray(x, dtype=float)
+    if x.size == 0:
+        return x
+    x = tau * (x - np.max(x))
     x = np.exp(x)
-    x = x / sum(x)
+    x = x / np.sum(x)
 
     return x
 
@@ -86,41 +89,44 @@ class SDRF:
         self.C.compute_ricci_curvature()
 
         ij_edge = find_min_edge(self.C.G.edges, self.C_type)
+        if ij_edge is None:
+            return 0.0
 
-        b0 = self.C.G.neighbors(ij_edge[0])
-        b1 = self.C.G.neighbors(ij_edge[1])
+        b0 = list(self.C.G.neighbors(ij_edge[0]))
+        b1 = list(self.C.G.neighbors(ij_edge[1]))
         # subgraph = nx.complete_graph(list(b0)+list(b1))
         # subgraph.remove_edge(*ij_edge)
         # kl_edges = subgraph.edges
-        kl_edges = cartesian(b0, b1)
+        candidates = {}
+        for edge in cartesian(b0, b1):
+            if edge[0] == edge[1] or self.C.G.has_edge(*edge):
+                continue
+            key = edge if self.C.G.is_directed() else frozenset(edge)
+            candidates.setdefault(key, edge)
+        kl_edges = list(candidates.values())
+        if not kl_edges:
+            return 0.0
 
         xs = np.zeros(len(kl_edges))
-        new_riccis = np.zeros(len(kl_edges))
-
         old_ricci = self.C.G.edges[ij_edge][self.C_type]
 
         for i, kl_edge in enumerate(kl_edges):
-            if kl_edge == set(ij_edge):
-                continue
+            trial_graph = self.C.G.copy()
+            trial_graph.add_edge(*kl_edge, weight=1.0)
+            trial_curvature = curvature_factory(self.C_type, trial_graph)
+            trial_curvature.compute_ricci_curvature()
+            xs[i] = trial_curvature.G.edges[ij_edge][self.C_type] - old_ricci
 
-            self.C.G.add_edge(*kl_edge, weight=1.0)
-            self.C.compute_ricci_curvature()
-            new_riccis[i] = self.C.G.edges[kl_edge][self.C_type]
-            xs[i] = new_riccis[i] - old_ricci
-            self.C.G.remove_edge(*kl_edge)
-
-        xs = stable_softmax(xs, tau)
+        probs = stable_softmax(xs, tau)
         # idx = npr.multinomial(1, xs)
-        self.dist = Categorical(probs=torch.FloatTensor(xs))
-        idx = self.dist.sample()
+        self.dist = Categorical(probs=torch.as_tensor(probs, dtype=torch.float32))
+        idx = int(self.dist.sample().item())
 
         # rewiring
         print(f'adding {kl_edges[idx]}')
-        self.C.G.add_edge(
-            *kl_edges[idx],
-            weight=1.0,
-            formanCurvature=new_riccis[idx]
-        )
+        self.C.G.add_edge(*kl_edges[idx], weight=1.0)
+        self.C = curvature_factory(self.C_type, self.C.G)
+        self.C.compute_ricci_curvature()
 
         # remove edge
         e = find_max_edge(self.C.G.edges, c_plus, self.C_type)
@@ -128,9 +134,7 @@ class SDRF:
             self.C.G.remove_edge(*e)
             print(f'removing {e}')
 
-        improvement = sum(xs) / len(xs)
-
-        return improvement
+        return float(xs[idx])
 
 
 if __name__ == '__main__':
