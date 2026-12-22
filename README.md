@@ -1,14 +1,34 @@
 # GraphAnalysis
 my tools for graph analysis
 
-[Graph rewiring atlas · 36 examples](#graph-rewiring-atlas)
+[Graph rewiring atlas · 36 examples](#graph-rewiring-atlas) ·
+[Original handwritten Python](original/) · [Tests and benchmarks](#tests-and-benchmarks)
+
+## Run SDRF
+
+**[Rust](rust/src/lib.rs) is the default engine** for Balanced Forman
+curvature and candidate edge scoring. The [Python API](gana/rewiring/ricci_flow.py)
+still handles NetworkX labels, edge order and seeded sampling.
+
+From a checkout, install with Python 3.10+, Rust and Cargo. The normal
+install builds the native extension in release mode. No extra or engine
+flag is needed.
 
 ```bash
-uv sync --extra test
-uv run pytest
+uv sync --locked
 ```
 
-`SDRF` now defaults to the Balanced Forman curvature defined in the cited
+```python
+import networkx as nx
+from gana.rewiring.ricci_flow import SDRF
+
+graph = nx.barbell_graph(5, 3)
+flow = SDRF(graph, seed=0)
+flow.step(tau=1000, c_plus=float("inf"))  # adds (4, 6)
+assert flow.C.G.has_edge(4, 6) and not graph.has_edge(4, 6)
+```
+
+`SDRF` uses the Balanced Forman curvature defined in the cited
 paper. This matters: the classic Forman curvature from
 `GraphRicciCurvature` does not score the triangle/four-cycle additions used by
 the paper's rewiring rule, so it can leave a bottleneck edge unchanged. The
@@ -88,7 +108,32 @@ no edge with negative curvature.
   <a href="examples/atlas/14.png"><img width="384" src="examples/atlas/14.png" alt="14. Step 18 between two 50-node cliques: adding 25–50 lowers minimum curvature, while 25–55 raises it."></a>
 </p>
 
+## Tests and benchmarks
+
+The [previous Python implementation](gana/rewiring/reference.py) is
+unchanged from [`7ff9950`](https://github.com/anthony0727/GraphAnalysis/blob/7ff9950bd5fb8767d52e57e3604db62afe7f4719/gana/rewiring/ricci_flow.py).
+It copies the graph and scores every edge for each candidate. The new
+engine scores just the target edge for each trial and updates the whole
+graph only after an edit.
+
+The [comparison tests](tests/test_incremental.py) check 12,342 edge
+scores across all 1,253 simple graphs through seven vertices up to
+isomorphism, 3,836 candidate scores and 48 seeded three-step runs per
+engine. They also check that ordinary calls reach Rust.
+
+```bash
+uv run --locked --extra test pytest -q
+uv run --locked benchmarks/step.py --nodes 4096 --rounds 7 --engines python default
+```
+
+The benchmark times one complete step, including NetworkX conversion.
+It checks that the incremental Python and default Rust engines return
+the same ordered edges and attributes before reporting times.
+
 ## Original 2022 plots
+
+[`original/`](original/) preserves the [April 8, 2023 source tree](https://github.com/anthony0727/GraphAnalysis/tree/ef6530466bca38d94fe4604b402a22da36462d97)
+byte for byte. It is not part of the installed package.
 
 <img width="300" alt="Screen Shot 2022-05-31 at 3 29 44 PM" src="https://user-images.githubusercontent.com/36752646/171113626-afd56f00-9bb6-48d8-b39a-532d310b212e.png">
 

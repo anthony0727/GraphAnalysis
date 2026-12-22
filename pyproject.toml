@@ -17,11 +17,26 @@ ricci = [
 test = ["pytest>=8.0"]
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
 
-[tool.hatch.build.targets.wheel]
-packages = ["gana"]
+[tool.maturin]
+manifest-path = "rust/Cargo.toml"
+module-name = "gana._rust"
+python-source = "."
+profile = "release"
+
+[tool.uv]
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "rust/Cargo.toml" },
+  { file = "rust/Cargo.lock" },
+  { file = "rust/src/**/*.rs" },
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+# Keep the historic source trees byte-for-byte intact.
+extend-exclude = ["original", "gana/rewiring/reference.py"]
